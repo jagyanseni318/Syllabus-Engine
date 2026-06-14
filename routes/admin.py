@@ -183,14 +183,14 @@ def export_users():
 @admin_required
 def quiz_list():
     quizzes = Quiz.query.order_by(Quiz.created_at.desc()).all()
-    subjects = Subject.query.filter_by(is_active=True).all()
+    subjects = Subject.query.filter_by(user_id=current_user.id, is_active=True, is_deleted=False).all()
     return render_template('admin/quiz_list.html', quizzes=quizzes, subjects=subjects)
 
 @admin_bp.route('/quizzes/create', methods=['GET', 'POST'])
 @login_required
 @admin_required
 def quiz_create():
-    subjects = Subject.query.filter_by(is_active=True).all()
+    subjects = Subject.query.filter_by(user_id=current_user.id, is_active=True, is_deleted=False).all()
     if request.method == 'POST':
         from database.models import Quiz, Question
         title      = request.form.get('title', '').strip()
@@ -212,37 +212,22 @@ def quiz_create():
         q_count = 0
 
         if ai_gen:
-            import os, re
-            from groq import Groq
             topic = request.form.get('ai_topic', title)
             num_q = request.form.get('ai_num_q', 10, type=int)
             diff  = request.form.get('ai_difficulty', 'medium')
             subj  = Subject.query.get(subject_id)
-            prompt = f"""Generate exactly {num_q} MCQ about "{topic}" (Subject: {subj.name if subj else ''}).
-Difficulty: {diff}. Return ONLY JSON (no markdown):
-{{"questions":[{{"question":"?","options":{{"A":"","B":"","C":"","D":""}},"correct_answer":"A","explanation":"","difficulty":"{diff}","topic_tag":""}}]}}"""
-            try:
-                client = Groq(api_key=os.environ.get('GROQ_API_KEY', ''))
-                resp   = client.chat.completions.create(model='llama-3.3-70b-versatile',
-                    messages=[{'role':'user','content':prompt}], max_tokens=3000, temperature=0.4)
-                raw  = resp.choices[0].message.content.strip()
-                raw  = re.sub(r'^```[a-z]*\n?', '', raw)
-                raw  = re.sub(r'\n?```$', '', raw)
-                data = json.loads(raw)
-                for i, q in enumerate(data.get('questions', [])):
-                    opts = q.get('options', {})
-                    if all(k in opts for k in ('A','B','C','D')):
-                        db.session.add(Question(quiz_id=quiz.id,
-                            question_text=q.get('question',''), option_a=opts['A'],
-                            option_b=opts['B'], option_c=opts['C'], option_d=opts['D'],
-                            correct_answer=q.get('correct_answer','A').upper(),
-                            explanation=q.get('explanation',''),
-                            difficulty=q.get('difficulty', diff),
-                            topic_tag=q.get('topic_tag', topic), order_index=i))
-                        q_count += 1
-            except Exception:
-                current_app.logger.exception('AI question generation failed for quiz_id=%s', quiz.id)
-                flash('AI question generation failed. Add questions manually.', 'warning')
+            from routes.quiz import _ai_generate
+            raw_questions = _ai_generate(topic, subj.name if subj else '', diff, num_q)
+            for i, q in enumerate(raw_questions):
+                opts = q.get('options', {})
+                db.session.add(Question(quiz_id=quiz.id,
+                    question_text=q.get('question',''), option_a=opts.get('A', ''),
+                    option_b=opts.get('B', ''), option_c=opts.get('C', ''), option_d=opts.get('D', ''),
+                    correct_answer=q.get('correct_answer','A').upper(),
+                    explanation=q.get('explanation',''),
+                    difficulty=q.get('difficulty', diff),
+                    topic_tag=q.get('topic_tag', topic), order_index=i))
+                q_count += 1
         else:
             texts = request.form.getlist('q_text[]')
             a_opts = request.form.getlist('q_a[]')

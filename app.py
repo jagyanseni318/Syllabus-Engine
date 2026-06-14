@@ -67,7 +67,7 @@ def create_app():
     with app.app_context():
         db.create_all()
         try:
-            from database.models import User, ChatRoom
+            from database.models import User, ChatRoom, Subject
             admin_email = os.environ.get('BOOTSTRAP_ADMIN_EMAIL', '').strip()
             admin_password = os.environ.get('BOOTSTRAP_ADMIN_PASSWORD', '')
             admin_name = os.environ.get('BOOTSTRAP_ADMIN_NAME', 'Admin').strip() or 'Admin'
@@ -80,6 +80,14 @@ def create_app():
                     admin_user.set_password(admin_password)
                     db.session.add(admin_user)
                     db.session.commit()
+                
+                # Seed default subjects for the admin user so they are globally available for quizzes
+                default_subjects = ["Maths", "English", "Chemistry", "Physics", "Social Science"]
+                for sub_name in default_subjects:
+                    existing_sub = Subject.query.filter_by(user_id=admin_user.id, name=sub_name, is_deleted=False).first()
+                    if not existing_sub:
+                        db.session.add(Subject(user_id=admin_user.id, name=sub_name, color="#4F46E5"))
+                db.session.commit()
         except Exception as e:
             db.session.rollback()
             print(f"Admin setup: {e}")

@@ -79,16 +79,26 @@ def index():
     ).count()
 
     # Admin-created quizzes assigned to this student (similar logic as quiz_home)
-    subject_ids = [s.id for s in subjects]
     assigned_quizzes = []
-    if subject_ids:
-        assigned_quizzes = (Quiz.query
-            .filter(Quiz.subject_id.in_(subject_ids))
-            .filter(Quiz.is_active.is_(True))
-            .filter(Quiz.cache_key.is_(None))
-            .order_by(Quiz.created_at.desc())
-            .limit(5)
-            .all())
+    if subjects:
+        subject_ids = [s.id for s in subjects]
+        subject_names = [s.name.strip().lower() for s in subjects]
+        from database.models import Subject as DbSubject
+        matching_subject_ids = [
+            subj.id for subj in DbSubject.query.filter(
+                (DbSubject.id.in_(subject_ids)) |
+                (db.func.lower(DbSubject.name).in_(subject_names))
+            ).all()
+        ]
+        if matching_subject_ids:
+            assigned_quizzes = (Quiz.query
+                .filter(Quiz.subject_id.in_(matching_subject_ids))
+                .filter(Quiz.is_active.is_(True))
+                .filter(Quiz.is_deleted.is_(False))
+                .filter(Quiz.cache_key.is_(None))
+                .order_by(Quiz.created_at.desc())
+                .limit(5)
+                .all())
 
     return render_template('dashboard/home.html',
         subject_data=subject_data,

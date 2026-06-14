@@ -317,7 +317,7 @@ function doSubmit(auto) {
     body: JSON.stringify({answers, auto_submit: auto})
   }).then(r => r.json()).then(d => {
     if (d.redirect) window.location = d.redirect;
-  }).catch(() => window.location = `/quiz/${QUIZ_ID}/result`);
+  }).catch(() => window.location = `/quiz/result/${ATTEMPT_ID}`);
 }
 
 document.getElementById('submit-btn').addEventListener('click', () => triggerSubmit(false));

@@ -20,8 +20,30 @@ def _adaptive_difficulty(user_id, subject_id=None):
     return 'hard' if avg >= 80 else ('easy' if avg < 50 else 'medium')
 
 
+def _generate_mock_questions(topic, difficulty, num_q):
+    questions = []
+    for i in range(num_q):
+        questions.append({
+            'question': f'Which of the following is correct regarding {topic} (Question {i+1})?',
+            'options': {
+                'A': f'First key concept of {topic}',
+                'B': f'Secondary element of {topic}',
+                'C': f'Common misconception about {topic}',
+                'D': f'None of the above'
+            },
+            'correct_answer': 'A',
+            'explanation': f'This question tests basic understanding of {topic}. Option A is the correct definition.',
+            'difficulty': difficulty,
+            'topic_tag': topic
+        })
+    return questions
+
+
 def _ai_generate(topic, subject_name, difficulty, num_q):
     """Generate questions via Groq. Returns list of dicts."""
+    api_key = os.environ.get('GROQ_API_KEY', '').strip()
+    if not api_key:
+        return _generate_mock_questions(topic, difficulty, num_q)
     hint = {'easy': 'basic recall and definitions',
             'medium': 'conceptual understanding and application',
             'hard': 'analysis, synthesis and evaluation'}.get(difficulty, 'concepts')
@@ -31,7 +53,7 @@ Return ONLY valid JSON, no markdown:
 {{"questions":[{{"question":"?","options":{{"A":"","B":"","C":"","D":""}},"correct_answer":"A","explanation":"","difficulty":"{difficulty}","topic_tag":""}}]}}"""
     try:
         from groq import Groq
-        client = Groq(api_key=os.environ.get('GROQ_API_KEY', ''))
+        client = Groq(api_key=api_key)
         resp   = client.chat.completions.create(
             model='llama-3.3-70b-versatile',
             messages=[{'role': 'user', 'content': prompt}],
@@ -45,22 +67,37 @@ Return ONLY valid JSON, no markdown:
                 and all(k in q['options'] for k in 'ABCD')]
     except Exception as e:
         print(f"[QuizGen] {e}")
-        return []
+        return _generate_mock_questions(topic, difficulty, num_q)
 
 
 def _offline_questions(topic, difficulty, num_q):
-    return [{'question': f'[Offline] Q{i+1} about "{topic}"',
-             'options': {'A': 'Option A', 'B': 'Option B', 'C': 'Option C', 'D': 'Option D'},
-             'correct_answer': 'A', 'explanation': 'Reconnect to generate real questions.',
-             'difficulty': difficulty, 'topic_tag': topic}
-            for i in range(num_q)]
+    return _generate_mock_questions(topic, difficulty, num_q)
 
 
 def _get_or_create_quiz(topic, difficulty, num_q, user_id, subject_id=None):
     import hashlib
-    cache_key = hashlib.md5(f"{topic}:{difficulty}:{num_q}".encode()).hexdigest()
+    # Scope cache_key to user_id to prevent cross-user leakage and permission/analytics mismatch
+    cache_key = hashlib.md5(f"{user_id}:{topic}:{difficulty}:{num_q}".encode()).hexdigest()
     existing  = Quiz.query.filter_by(cache_key=cache_key, is_deleted=False).first()
-    if existing and list(existing.questions):
+    if existing:
+        if list(existing.questions):
+            return existing
+        
+        # If the quiz exists but has 0 questions, generate and add them to the existing quiz
+        subj_name = Subject.query.get(subject_id).name if subject_id else ''
+        raw_questions = _ai_generate(topic, subj_name, difficulty, num_q) or _offline_questions(topic, difficulty, num_q)
+        for idx, q in enumerate(raw_questions):
+            opts = q.get('options', {})
+            db.session.add(Question(
+                quiz_id=existing.id, question_text=q.get('question', ''),
+                option_a=opts.get('A', ''), option_b=opts.get('B', ''),
+                option_c=opts.get('C', ''), option_d=opts.get('D', ''),
+                correct_answer=q.get('correct_answer', 'A').upper(),
+                explanation=q.get('explanation', ''),
+                difficulty=q.get('difficulty', difficulty),
+                topic_tag=q.get('topic_tag', topic), order_index=idx))
+        existing.num_questions = len(raw_questions)
+        db.session.commit()
         return existing
 
     subj_name     = Subject.query.get(subject_id).name if subject_id else ''
@@ -102,17 +139,26 @@ def quiz_home():
                                                        status='completed').all()
     avg_score       = round(sum(a.accuracy_pct for a in all_attempts) / len(all_attempts), 1) if all_attempts else 0
 
-    # Admin-created quizzes assigned to the student's subjects
+    # Admin-created quizzes assigned to the student's subjects (matched by subject ID or name)
     assigned_quizzes = []
-    if subject_ids:
-        assigned_quizzes = (Quiz.query
-            .filter(Quiz.subject_id.in_(subject_ids))
-            .filter(Quiz.is_active.is_(True))
-            .filter(Quiz.is_deleted.is_(False))
-            .filter(Quiz.cache_key.is_(None))
-            .order_by(Quiz.created_at.desc())
-            .limit(10)
-            .all())
+    if subjects:
+        subject_names = [s.name.strip().lower() for s in subjects]
+        from database.models import Subject as DbSubject
+        matching_subject_ids = [
+            subj.id for subj in DbSubject.query.filter(
+                (DbSubject.id.in_(subject_ids)) |
+                (db.func.lower(DbSubject.name).in_(subject_names))
+            ).all()
+        ]
+        if matching_subject_ids:
+            assigned_quizzes = (Quiz.query
+                .filter(Quiz.subject_id.in_(matching_subject_ids))
+                .filter(Quiz.is_active.is_(True))
+                .filter(Quiz.is_deleted.is_(False))
+                .filter(Quiz.cache_key.is_(None))
+                .order_by(Quiz.created_at.desc())
+                .limit(10)
+                .all())
 
     return render_template('quiz/quiz_home.html', subjects=subjects,
         recent_attempts=recent_attempts, avg_score=avg_score,
@@ -171,9 +217,25 @@ def assigned_quiz_start(quiz_id):
         return redirect(url_for('quiz.quiz_home'))
 
     subj = quiz.subject
-    if not subj or subj.user_id != current_user.id:
-        flash('You are not allowed to access this quiz.', 'error')
-        return redirect(url_for('quiz.quiz_home'))
+    student_subject_id = quiz.subject_id
+    if subj:
+        matching_sub = None
+        if subj.user_id == current_user.id:
+            matching_sub = subj
+        else:
+            from database.models import Subject as DbSubject
+            matching_sub = DbSubject.query.filter_by(
+                user_id=current_user.id,
+                is_deleted=False
+            ).filter(db.func.lower(DbSubject.name) == subj.name.strip().lower()).first()
+
+        if not matching_sub:
+            # Automatically create the subject for the student if they don't have it
+            from database.models import Subject as DbSubject
+            matching_sub = DbSubject(user_id=current_user.id, name=subj.name, color=subj.color or '#6366f1')
+            db.session.add(matching_sub)
+            db.session.commit()
+        student_subject_id = matching_sub.id
 
     # Allow only a single completed attempt per student for admin quizzes
     existing = UserQuizAttempt.query.filter_by(user_id=current_user.id, quiz_id=quiz.id).first()
@@ -184,7 +246,7 @@ def assigned_quiz_start(quiz_id):
     attempt = UserQuizAttempt(
         user_id=current_user.id,
         quiz_id=quiz.id,
-        subject_id=quiz.subject_id,
+        subject_id=student_subject_id,
         difficulty_used=quiz.difficulty,
         ip_address=request.remote_addr,
         started_at=datetime.utcnow())

@@ -29,6 +29,15 @@ def login():
                 flash('Admin Dashboard Access Granted!', 'success')
                 return redirect(next_page or url_for('admin.index'))
             elif user.role == 'student':
+                # Auto-seed default subjects for the student so they have all core subjects automatically on login if missing
+                from database.models import Subject
+                default_subjects = ["Maths", "English", "Chemistry", "Physics", "Social Science"]
+                user_subjects = [s.name.strip().lower() for s in Subject.query.filter_by(user_id=user.id, is_deleted=False).all()]
+                for sub_name in default_subjects:
+                    if sub_name.lower() not in user_subjects:
+                        db.session.add(Subject(user_id=user.id, name=sub_name, color="#4F46E5"))
+                db.session.commit()
+
                 flash('Welcome to Student Dashboard!', 'success')
                 return redirect(next_page or url_for('dashboard.index'))
             else:
@@ -63,6 +72,13 @@ def signup():
         )
         user.set_password(password)
         db.session.add(user)
+        db.session.commit()
+
+        # Seed default subjects for the student so they have all core subjects automatically
+        from database.models import Subject
+        default_subjects = ["Maths", "English", "Chemistry", "Physics", "Social Science"]
+        for sub_name in default_subjects:
+            db.session.add(Subject(user_id=user.id, name=sub_name, color="#4F46E5"))
         db.session.commit()
         
         if not smtp_configured:
